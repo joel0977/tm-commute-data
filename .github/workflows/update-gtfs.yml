@@ -1,0 +1,54 @@
+name: Update GTFS data
+
+on:
+  schedule:
+    - cron: "17 8 3 * *"     # the 3rd of every month, 08:17 UTC (03:17 in Bogota)
+  workflow_dispatch:          # the "Run workflow" button
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-gtfs
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+
+      - name: Install converter dependencies
+        run: pip install -r tools/requirements.txt
+
+      - name: Download the official GTFS
+        run: |
+          curl -fL --retry 5 --retry-delay 30 --retry-all-errors --connect-timeout 30 --max-time 1200 \
+               -A "TMCommute-data-updater" -o GTFS.zip https://gtfs.transmilenio.gov.co/GTFS.zip
+          ls -l GTFS.zip
+          python -c "import zipfile; z=zipfile.ZipFile('GTFS.zip'); assert z.testzip() is None; print(len(z.namelist()), 'files')"
+
+      - name: Convert to network.json
+        run: python tools/gtfs_to_network.py GTFS.zip -o network.json
+
+      - name: Sanity checks and manifest
+        id: manifest
+        run: python tools/make_manifest.py network.json --data-dir data
+
+      - name: Record the check (keeps the repository active so GitHub does not pause this schedule)
+        run: date -u +"%Y-%m-%dT%H:%M:%SZ  changed=${{ steps.manifest.outputs.changed }}" > data/last-check.txt
+
+      - name: Commit and push
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          git diff --cached --quiet || git commit -m "Monthly GTFS update (changed=${{ steps.manifest.outputs.changed }})"
+          git push
