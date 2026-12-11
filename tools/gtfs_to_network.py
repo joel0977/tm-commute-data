@@ -14,13 +14,20 @@ unzipped to disk. Needs roughly 2-3 GB of RAM and 1-2 minutes.
 What it produces (format 1)
 {
   "format": 1,
-  "meta": {feed_version, valid_from, valid_to, generated, source, counts...},
+  "meta": {feed_version, valid_from, valid_to, generated, source, counts..., "fare": {price, currency, transfer_min}},
   "overrides": {"2026-11-02": "U", ...},     # dates whose service differs from their weekday (holidays)
   "stations": [{"id","name","kind","lat","lon","code"?,"alt"?:[platform stop ids]}, ...],
   "walks":    [[stationA, stationB, minutes], ...],            # undirected walking links (from coordinates)
   "patterns": [{"route","name","kind","route_id","stops":[station idx...],"off":[seconds from 1st stop...],
-                "svc":{"W":{"n":[27 trips per hour],"f":[27 ride-time factors]}, "S":{...}, "U":{...}}}, ...]
+                "shape": index into "shapes" (absent when the feed has no shape for the pattern),
+                "arc": [metres along that path to the first stop, then to each next stop...] (from shape_dist_traveled),
+                "plat": {"<stop index>": "platform label"} (only stations whose platforms differ between lines),
+                "svc":{"W":{"n":[27 trips per hour],"f":[27 ride-time factors]}, "S":{...}, "U":{...}}}, ...],
+  "shapes":   ["<encoded polyline>", ...]       # the road path of each line (from shapes.txt), see encode_polyline
 }
+- "shapes": each string is a Google "encoded polyline" (precision 1e-5 degrees, about 1 m) of a shape that
+  shapes.txt gives, simplified so it stays within --shape-tolerance metres of the original. The app draws a ride
+  along it instead of straight lines between stops. A pattern uses the shape most of its trips use.
 - Day types: W = weekday (Mon-Fri), S = Saturday, U = Sunday / holiday. Hours 0..26 (GTFS goes past 24:00).
 - Station "kind": trunk (TransMilenio trunk stations, platforms merged into their parent station), feeder
   (TM feeder / dual street stops), zonal (SITP stops), cable (TransMiCable).
@@ -100,11 +107,17 @@ def time_to_sec(s: pd.Series) -> np.ndarray:
 
 
 def read_stop_times(feed: Feed, stop_to_node: dict[str, int]):
-    """Stream stop_times.txt -> parallel int32 arrays (trip code, node, stop_sequence, seconds)."""
+    """Stream stop_times.txt -> parallel arrays (trip code, node, stop_sequence, seconds, shape_dist_traveled, stop id code)."""
     trip_map: dict[str, int] = {}
-    T, N, Q, S = [], [], [], []
+    sid_map: dict[str, int] = {}
+    T, N, Q, S, D, I = [], [], [], [], [], []
     total = missing = unknown = 0
     usecols = ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"]
+    with feed.open("stop_times.txt") as f0:
+        header = pd.read_csv(f0, dtype=str, encoding="utf-8-sig", nrows=0).columns
+    has_dist = "shape_dist_traveled" in header
+    if has_dist:
+        usecols.append("shape_dist_traveled")
     with feed.open("stop_times.txt") as f:
         reader = pd.read_csv(f, dtype=str, encoding="utf-8-sig", usecols=usecols, chunksize=1_000_000,
                              keep_default_na=False, na_values=[""])
@@ -124,10 +137,17 @@ def read_stop_times(feed: Feed, stop_to_node: dict[str, int]):
             N.append(node.to_numpy()[ok].astype(np.int32))
             Q.append(seq[ok].astype(np.int32))
             S.append(np.rint(sec[ok]).astype(np.int32))
+            dist = (pd.to_numeric(ch["shape_dist_traveled"], errors="coerce").to_numpy(dtype=np.float64)
+                    if has_dist else np.full(len(ch), np.nan))
+            D.append(dist[ok].astype(np.float32))
+            scodes, suniq = pd.factorize(ch["stop_id"])
+            sg = np.fromiter((sid_map.setdefault(u, len(sid_map)) for u in suniq), dtype=np.int64, count=len(suniq))
+            I.append(np.where(scodes >= 0, sg[np.maximum(scodes, 0)], -1)[ok].astype(np.int32))
             log(f"  stop_times: {total:,} rows read")
     if missing or unknown:
         log(f"  WARNING: dropped {missing:,} rows with missing time/sequence and {unknown:,} with unknown stop_id")
-    return np.concatenate(T), np.concatenate(N), np.concatenate(Q), np.concatenate(S), list(trip_map.keys())
+    return (np.concatenate(T), np.concatenate(N), np.concatenate(Q), np.concatenate(S), list(trip_map.keys()),
+            np.concatenate(D), np.concatenate(I), list(sid_map.keys()))
 
 
 # --------------------------------------------------------------------------- calendar
@@ -240,6 +260,177 @@ def build_walks(lat, lon, kind, radius, zonal_radius, max_links, speed, detour):
 
 # --------------------------------------------------------------------------- main build
 
+# ---------------------------------------------------------------- shapes
+
+def encode_polyline(lats, lons) -> str:
+    """Google encoded polyline, precision 1e-5 degrees (about 1.1 m)."""
+    out = []
+    pl = pn = 0
+    for la, lo in zip(lats, lons):
+        a = int(round(la * 1e5)); b = int(round(lo * 1e5))
+        for d in (a - pl, b - pn):
+            v = ~(d << 1) if d < 0 else (d << 1)
+            while v >= 0x20:
+                out.append(chr((0x20 | (v & 0x1F)) + 63))
+                v >>= 5
+            out.append(chr(v + 63))
+        pl, pn = a, b
+    return "".join(out)
+
+
+def simplify(x: np.ndarray, y: np.ndarray, tol: float) -> np.ndarray:
+    """Douglas-Peucker on local metres; returns the indices kept (always the first and the last point)."""
+    n = len(x)
+    if n < 3:
+        return np.arange(n)
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b <= a + 1:
+            continue
+        dx, dy = x[b] - x[a], y[b] - y[a]
+        L = math.hypot(dx, dy)
+        px, py = x[a + 1:b] - x[a], y[a + 1:b] - y[a]
+        if L < 1e-9:
+            d = np.hypot(px, py)
+        else:
+            d = np.abs(px * dy - py * dx) / L
+            # beyond the ends of the chord the distance is to the end point
+            t = (px * dx + py * dy) / (L * L)
+            d = np.where(t < 0, np.hypot(px, py), np.where(t > 1, np.hypot(px - dx, py - dy), d))
+        k = int(np.argmax(d))
+        if d[k] > tol:
+            m = a + 1 + k
+            keep[m] = True
+            stack.append((a, m)); stack.append((m, b))
+    return np.flatnonzero(keep)
+
+
+def haversine_cum(la: np.ndarray, lo: np.ndarray) -> np.ndarray:
+    """Metres along a polyline on the sphere (the metric shape_dist_traveled is given in)."""
+    R = 6371008.8
+    p1, p2 = np.radians(la[:-1]), np.radians(la[1:])
+    h = np.sin((p2 - p1) / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(np.radians(lo[1:] - lo[:-1]) / 2) ** 2
+    return np.r_[0.0, np.cumsum(2 * R * np.arcsin(np.sqrt(h)))]
+
+
+def app_cum(la: np.ndarray, lo: np.ndarray) -> np.ndarray:
+    """Metres along a polyline the way the app measures them (flat earth; see Shapes.kt, kx/ky)."""
+    kx = 111320.0 * math.cos(math.radians(la[len(la) // 2]))
+    return np.r_[0.0, np.cumsum(np.hypot(np.diff(lo) * kx, np.diff(la) * 110574.0))]
+
+
+def build_shapes(feed: Feed, trips: pd.DataFrame, tdf: pd.DataFrame, tol: float):
+    """Returns (encoded shapes, {pattern: index into them}, {pattern: shape_id}, {shape_id: (distance along the original
+    path at each kept point, distance along the simplified path)}). Empty when the feed has no shapes."""
+    if not feed.has("shapes.txt") or "shape_id" not in trips.columns:
+        log("no shapes.txt in the feed: lines will be drawn between their stops")
+        return [], {}, {}, {}
+    log("reading shapes.txt")
+    sh = feed.table("shapes.txt")
+    sh["shape_pt_lat"] = pd.to_numeric(sh.shape_pt_lat, errors="coerce")
+    sh["shape_pt_lon"] = pd.to_numeric(sh.shape_pt_lon, errors="coerce")
+    sh["shape_pt_sequence"] = pd.to_numeric(sh.shape_pt_sequence, errors="coerce")
+    sh = sh.dropna(subset=["shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"])
+    # the shape most of a pattern's trips use
+    tshape = tdf.trip_id.map(trips.shape_id)
+    pat_shape = (pd.DataFrame({"pat": tdf.pat.to_numpy(), "shape": tshape.to_numpy()}).dropna()
+                 .groupby("pat").shape.agg(lambda s: s.value_counts().index[0]))
+    wanted = set(pat_shape.unique())
+    sh = sh[sh.shape_id.isin(wanted)].sort_values(["shape_id", "shape_pt_sequence"], kind="stable")
+    encoded: list[str] = []
+    index: dict[str, int] = {}
+    maps: dict[str, tuple] = {}
+    npts = nkept = 0
+    for sid, g in sh.groupby("shape_id", sort=False):
+        la = g.shape_pt_lat.to_numpy(); lo = g.shape_pt_lon.to_numpy()
+        x = (lo - lo[0]) * 111320.0 * math.cos(math.radians(float(la.mean())))
+        y = (la - la[0]) * 110574.0
+        k = simplify(x, y, tol)
+        npts += len(la); nkept += len(k)
+        index[sid] = len(encoded)
+        encoded.append(encode_polyline(la[k], lo[k]))
+        la_r = np.round(la[k] * 1e5) / 1e5; lo_r = np.round(lo[k] * 1e5) / 1e5       # what the app decodes
+        maps[sid] = (haversine_cum(la, lo)[k], app_cum(la_r, lo_r), la_r, lo_r)
+    log(f"{len(encoded):,} shapes, {npts:,} points -> {nkept:,} after simplifying to {tol:g} m "
+        f"({sum(len(e) for e in encoded) / 1e3:.0f} KB of text)")
+    ok = {int(p): s for p, s in pat_shape.items() if s in index}
+    return encoded, {p: index[s] for p, s in ok.items()}, ok, maps
+
+
+def platform_labels(stops: pd.DataFrame) -> dict[str, tuple[str, str]]:
+    """child stop id -> (parent station id, label): the part of the platform's name after the station's name
+    ("Calle 106 B - 2 ó 5" at Calle 106 -> "B - 2 ó 5", "Portal Norte T1" at Portal Norte - Unicervantes -> "T1")."""
+    st = stops.set_index("stop_id")
+    out = {}
+    for sid, par in zip(stops.stop_id, stops.parent_station):
+        if not isinstance(par, str) or par not in st.index:
+            continue
+        base = " ".join(str(st.at[par, "stop_name"]).split()).split(" - ")[0].strip()
+        name = " ".join(str(st.at[sid, "stop_name"]).split())
+        label = name[len(base):].strip(" -") if base and name.startswith(base) else name
+        label = label.rstrip(" .")          # "T4." and "T4" are the same platform to a rider
+        if label:
+            out[sid] = (par, label)
+    return out
+
+
+def build_arcs_and_platforms(trips, tdf, pat_row, m, idx, dist, sidc, sid_list, cnt, pat_shape_id, shape_maps,
+                             stops, rep, rep_ids, stop_to_node, node):
+    """Per pattern: {pattern: [arc of the first stop, then the metres to each next stop]} along its simplified path,
+    and {pattern: {stop index: platform label}} for stations whose platforms differ between lines."""
+    arc_of: dict[int, list] = {}
+    plat_of: dict[int, dict] = {}
+    # ---- arcs from shape_dist_traveled, using only the trips that run on the pattern's own shape
+    if pat_shape_id and np.isfinite(dist).any():
+        trip_shape = np.full(len(cnt), -1, dtype=np.int64)
+        codes, uniq = pd.factorize(tdf.trip_id.map(trips.shape_id))
+        trip_shape[tdf.row.to_numpy()] = codes
+        code_of = {u: i for i, u in enumerate(uniq)}
+        pat_code = np.full(int(tdf.pat.max()) + 1, -2, dtype=np.int64)
+        for p, s in pat_shape_id.items():
+            pat_code[p] = code_of.get(s, -2)
+        row_shape = np.repeat(trip_shape, cnt)[m]
+        pr = pat_row[m]
+        use = (row_shape == pat_code[pr]) & np.isfinite(dist[m])
+        d = pd.DataFrame({"pat": pr[use], "i": idx[m][use], "d": dist[m][use].astype(np.float64)})
+        med = d.groupby(["pat", "i"], sort=True).d.median().reset_index()
+        for p, g in med.groupby("pat", sort=False):
+            p = int(p)
+            if p not in pat_shape_id or pat_shape_id[p] not in shape_maps:
+                continue
+            g = g.sort_values("i")
+            if g.i.to_numpy().tolist() != list(range(len(g))):
+                continue
+            orig, simp = shape_maps[pat_shape_id[p]][:2]
+            a = np.maximum.accumulate(np.interp(g.d.to_numpy(), orig, simp))
+            r = np.rint(a).astype(np.int64)
+            arc_of[p] = [int(r[0])] + np.diff(r).astype(int).tolist()
+        log(f"{len(arc_of):,} patterns with stop positions from shape_dist_traveled")
+    # ---- platforms
+    labels = platform_labels(stops)
+    if labels and sid_list:
+        sid_arr = np.array(sid_list, dtype=object)
+        is_child = np.array([s in labels for s in sid_list], dtype=bool)
+        mm = m & is_child[np.maximum(sidc, 0)] & (sidc >= 0)
+        if mm.any():
+            pl = pd.DataFrame({"pat": pat_row[mm], "i": idx[mm], "sid": sidc[mm]})
+            cntp = pl.groupby(["pat", "i", "sid"], sort=False).size().reset_index(name="n")
+            best = cntp.sort_values("n", ascending=False).drop_duplicates(["pat", "i"])
+            per_parent: dict[str, set] = defaultdict(set)
+            for sid in best.sid.unique():
+                par, lab = labels[sid_arr[int(sid)]]
+                per_parent[par].add(lab)
+            for pat_, i_, sid_ in zip(best.pat, best.i, best.sid):
+                par, lab = labels[sid_arr[int(sid_)]]
+                if len(per_parent[par]) >= 2:        # a station with a single platform needs no label
+                    plat_of.setdefault(int(pat_), {})[str(int(i_))] = lab
+        log(f"{len(plat_of):,} patterns with platform labels ({sum(len(v) for v in plat_of.values()):,} stops)")
+    return arc_of, plat_of
+
+
 def build(feed: Feed, args) -> dict:
     # ---- stops -> station nodes (platforms merged into parent stations)
     log("reading stops/routes/trips")
@@ -276,19 +467,19 @@ def build(feed: Feed, args) -> dict:
 
     # ---- stop_times
     log("streaming stop_times.txt")
-    trip, node, seq, sec, trip_ids = read_stop_times(feed, stop_to_node)
+    trip, node, seq, sec, trip_ids, dist, sidc, sid_list = read_stop_times(feed, stop_to_node)
     order = np.lexsort((seq, trip))
-    trip, node, seq, sec = trip[order], node[order], seq[order], sec[order]
+    trip, node, seq, sec, dist, sidc = trip[order], node[order], seq[order], sec[order], dist[order], sidc[order]
     del order, seq
     # drop consecutive repeats of the same station (e.g. two platforms of one station)
     dup = np.zeros(len(trip), dtype=bool)
     dup[1:] = (trip[1:] == trip[:-1]) & (node[1:] == node[:-1])
-    trip, node, sec = trip[~dup], node[~dup], sec[~dup]
+    trip, node, sec, dist, sidc = trip[~dup], node[~dup], sec[~dup], dist[~dup], sidc[~dup]
     start = np.flatnonzero(np.r_[True, trip[1:] != trip[:-1]])
     cnt = np.diff(np.r_[start, len(trip)])
     keep_trip = cnt >= 2
     row_keep = np.repeat(keep_trip, cnt)
-    trip, node, sec = trip[row_keep], node[row_keep], sec[row_keep]
+    trip, node, sec, dist, sidc = trip[row_keep], node[row_keep], sec[row_keep], dist[row_keep], sidc[row_keep]
     start = np.flatnonzero(np.r_[True, trip[1:] != trip[:-1]])
     cnt = np.diff(np.r_[start, len(trip)])
     log(f"{len(start):,} trips, {len(trip):,} stop visits")
@@ -317,6 +508,9 @@ def build(feed: Feed, args) -> dict:
     npat = int(tdf.pat.max()) + 1
     log(f"{npat:,} distinct route patterns")
 
+    # ---- road paths (shapes.txt) and where each pattern's stops lie on them (shape_dist_traveled)
+    shapes, shape_of, pat_shape_id, shape_maps = build_shapes(feed, trips, tdf, args.shape_tolerance)
+
     # ---- typical offsets per pattern (median over its trips)
     pat_of_trip = np.full(len(start), -1, dtype=np.int64)
     pat_of_trip[tdf.row.to_numpy()] = tdf.pat.to_numpy()
@@ -324,6 +518,9 @@ def build(feed: Feed, args) -> dict:
     m = pat_row >= 0
     rows = pd.DataFrame({"pat": pat_row[m].astype(np.int32), "i": idx[m].astype(np.int32), "off": off[m]})
     med = rows.groupby(["pat", "i"], sort=True).off.median().reset_index()
+    # stop positions along the path: median shape_dist_traveled of the trips that use the pattern's own shape
+    arc_of, plat_of = build_arcs_and_platforms(
+        trips, tdf, pat_row, m, idx, dist, sidc, sid_list, cnt, pat_shape_id, shape_maps, stops, rep, rep_ids, stop_to_node, node)
     del rows, pat_row
     mp = med.pat.to_numpy()
     mb = np.flatnonzero(np.r_[True, mp[1:] != mp[:-1], True]) if len(mp) else np.array([0])
@@ -401,6 +598,28 @@ def build(feed: Feed, args) -> dict:
         v = round(float(v), 1)
         return int(v) if v == int(v) else v
 
+    def arc_fits(p: int) -> bool:
+        """shape_dist_traveled is only trusted where each stop lies near the path at the distance it states (in this feed
+        many SITP stops share one distance); otherwise the app places the stops on the path itself."""
+        arcs = arc_of.get(p)
+        if arcs is None or len(arcs) != len(pattern_nodes[p]) or p not in pat_shape_id:
+            return False
+        _, simc, la, lo = shape_maps[pat_shape_id[p]]
+        kx = 111320.0 * math.cos(math.radians(la[len(la) // 2]))
+        cum = np.cumsum(arcs).astype(np.float64)
+        if np.any(np.diff(cum) < 0):
+            return False
+        a = np.clip(cum, 0, simc[-1])
+        i = np.clip(np.searchsorted(simc, a, side="right") - 1, 0, len(simc) - 2)
+        t = (a - simc[i]) / np.maximum(simc[i + 1] - simc[i], 1e-9)
+        pla = la[i] + (la[i + 1] - la[i]) * t
+        plo = lo[i] + (lo[i + 1] - lo[i]) * t
+        sla = np.array([st_rows[v]["lat"] for v in pattern_nodes[p]]); slo = np.array([st_rows[v]["lon"] for v in pattern_nodes[p]])
+        off = np.hypot((plo - slo) * kx, (pla - sla) * 110574.0)
+        return bool(off.max() <= 120.0)
+
+    good_arc = {p for p in arc_of if arc_fits(p)}
+    log(f"{len(good_arc):,} of {len(arc_of):,} patterns have shape_dist_traveled values that match their stops")
     patterns = []
     for p in range(npat):
         r = rep_trip.loc[p]
@@ -424,10 +643,25 @@ def build(feed: Feed, args) -> dict:
             "route_id": r.route_id,
             "stops": pattern_nodes[p],
             "off": o.tolist(),
+            **({"shape": shape_of[p]} if p in shape_of else {}),
+            **({"arc": arc_of[p]} if p in good_arc else {}),
+            **({"plat": plat_of[p]} if p in plat_of else {}),
             "svc": svc,
         })
 
+    fare = None
+    if feed.has("fare_attributes.txt"):
+        fa = feed.table("fare_attributes.txt")
+        if len(fa):
+            f0 = fa.iloc[0]
+            price = pd.to_numeric(f0.get("price"), errors="coerce")
+            dur = pd.to_numeric(f0.get("transfer_duration"), errors="coerce")
+            if not np.isnan(price):
+                fare = {"price": int(round(float(price))), "currency": str(f0.get("currency_type") or "COP")}
+                if not np.isnan(dur):
+                    fare["transfer_min"] = int(round(float(dur) / 60))
     meta = {
+        **({"fare": fare} if fare else {}),
         "feed_version": feed_version, "valid_from": valid_from, "valid_to": valid_to,
         "generated": dt.datetime.now().isoformat(timespec="seconds"),
         "source": os.path.basename(args.gtfs),
@@ -438,6 +672,8 @@ def build(feed: Feed, args) -> dict:
     }
     out = {"format": FORMAT_VERSION, "meta": meta, "overrides": overrides,
            "stations": st_rows, "walks": walks, "patterns": patterns}
+    if shapes:
+        out["shapes"] = shapes
     return out
 
 
@@ -449,6 +685,12 @@ def validate(out: dict) -> None:
         assert all(b >= a for a, b in zip(p["off"], p["off"][1:])), f"pattern {i}: offsets decrease"
         for d, e in p["svc"].items():
             assert d in DAYS and len(e["n"]) == HOURS and len(e.get("f", e["n"])) == HOURS
+    nsh = len(out.get("shapes", []))
+    for i, p in enumerate(out["patterns"]):
+        assert "arc" not in p or len(p["arc"]) == len(p["stops"]), f"pattern {i}: arc/stops mismatch"
+        assert all(0 <= int(k) < len(p["stops"]) for k in p.get("plat", {})), f"pattern {i}: bad platform index"
+    for i, p in enumerate(out["patterns"]):
+        assert "shape" not in p or 0 <= p["shape"] < nsh, f"pattern {i}: bad shape index"
     for a, b, m in out["walks"]:
         assert 0 <= a < b < ns and m >= 1
 
@@ -464,6 +706,8 @@ def main() -> int:
     ap.add_argument("--max-links", type=int, default=6, help="max nearest links kept per stop (default 6)")
     ap.add_argument("--walk-speed", type=float, default=75, help="walking speed in m/min (default 75 = 4.5 km/h)")
     ap.add_argument("--detour", type=float, default=1.3, help="street detour factor over straight line (default 1.3)")
+    ap.add_argument("--shape-tolerance", type=float, default=4.0,
+                    help="metres a simplified line shape may differ from shapes.txt (default 4)")
     args = ap.parse_args()
 
     out = build(Feed(args.gtfs), args)
