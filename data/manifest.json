@@ -1,16 +1,16 @@
 {
   "format": 1,
-  "generated": "2026-12-11T07:48:36",
+  "generated": "2026-12-19T16:03:38",
   "feed_version": "1",
   "valid_from": "2026-01-01",
   "valid_to": "2027-12-31",
   "file": "network.json.gz",
-  "size_bytes": 940246,
-  "sha256": "d252bed7cbc38308e21f6d5787bc6d13f16ba43e2bb64044943e4909285106b0",
-  "content_sha256": "5b0d35aef7b7efd411929a8aa1762e3411fef609a419cdf23d80ba77769783e4",
+  "size_bytes": 938403,
+  "sha256": "e6b362d6109a0a8ea00624a3e9143d9a1935d7ffb464c23c8468ab3718351f52",
+  "content_sha256": "3c97a19e7f458a0753d71b5c68d9479f3b586a21b53a1a77b5d474325013de85",
   "counts": {
-    "stations": 7565,
-    "patterns": 1540,
-    "walks": 6244
+    "stations": 7575,
+    "patterns": 1521,
+    "walks": 6282
   }
 }
