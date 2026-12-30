@@ -17,6 +17,7 @@ What it produces (format 1)
   "meta": {feed_version, valid_from, valid_to, generated, source, counts..., "fare": {price, currency, transfer_min}},
   "overrides": {"2026-11-02": "U", ...},     # dates whose service differs from their weekday (holidays)
   "stations": [{"id","name","kind","lat","lon","code"?,"alt"?:[platform stop ids]}, ...],
+             # trunk stations also "plats": {"platform label": [lat,lon]}, for the walk between platforms (app 4.0.43)
   "walks":    [[stationA, stationB, minutes], ...],            # undirected walking links (from coordinates)
   "patterns": [{"route","name","kind","route_id","stops":[station idx...],"off":[seconds from 1st stop...],
                 "shape": index into "shapes" (absent when the feed has no shape for the pattern),
@@ -37,6 +38,9 @@ What it produces (format 1)
   app must identify a position on a pattern by (pattern, index in stops), not by station.
 - svc.n[h] = trips starting in hour h (headway = 60 / n minutes). svc.f[h] = how much slower/faster than
   the typical trip a trip starting in that hour is (ride time = off * f), so peak-hour slowdowns are kept.
+- svc.d (optional, app 4.0.42; older apps skip it) = exact departures from the first stop, in whole minutes of the service
+  day, each stored as the minutes since the one before: the first departure of the day, then every one from 20:00 on
+  (LATE_FROM; at least the last one of the day). Absent for patterns published by frequency (frequencies.txt).
   Frequency-based trips (frequencies.txt, e.g. TransMiCable) are converted to trips per hour.
 """
 from __future__ import annotations
@@ -57,6 +61,7 @@ import pandas as pd
 
 FORMAT_VERSION = 1
 HOURS = 27
+LATE_FROM = 20 * 60      # minutes; same value as ServiceDay.LATE_FROM in the app
 DAYS = ("W", "S", "U")
 DAY_INDEX = {d: i for i, d in enumerate(DAYS)}
 _T0 = time.time()
@@ -380,9 +385,11 @@ def platform_labels(stops: pd.DataFrame) -> dict[str, tuple[str, str]]:
 def build_arcs_and_platforms(trips, tdf, pat_row, m, idx, dist, sidc, sid_list, cnt, pat_shape_id, shape_maps,
                              stops, rep, rep_ids, stop_to_node, node):
     """Per pattern: {pattern: [arc of the first stop, then the metres to each next stop]} along its simplified path,
-    and {pattern: {stop index: platform label}} for stations whose platforms differ between lines."""
+    {pattern: {stop index: platform label}} for stations whose platforms differ between lines, and where those platforms
+    are: {station id: {platform label: [lat, lon]}}."""
     arc_of: dict[int, list] = {}
     plat_of: dict[int, dict] = {}
+    plat_pos: dict[str, dict] = {}
     # ---- arcs from shape_dist_traveled, using only the trips that run on the pattern's own shape
     if pat_shape_id and np.isfinite(dist).any():
         trip_shape = np.full(len(cnt), -1, dtype=np.int64)
@@ -427,8 +434,16 @@ def build_arcs_and_platforms(trips, tdf, pat_row, m, idx, dist, sidc, sid_list, 
                 par, lab = labels[sid_arr[int(sid_)]]
                 if len(per_parent[par]) >= 2:        # a station with a single platform needs no label
                     plat_of.setdefault(int(pat_), {})[str(int(i_))] = lab
+            where = {s: (la, lo) for s, la, lo in zip(stops.stop_id, stops.stop_lat, stops.stop_lon)}
+            # two stop ids may be one platform to a rider: the one most lines use says where it is
+            for sid in best.sid.value_counts().index:
+                par, lab = labels[sid_arr[int(sid)]]
+                la, lo = where[sid_arr[int(sid)]]
+                if len(per_parent[par]) >= 2 and np.isfinite(la) and np.isfinite(lo):
+                    plat_pos.setdefault(par, {}).setdefault(lab, [round(float(la), 5), round(float(lo), 5)])
+            plat_pos = {par: dict(sorted(v.items())) for par, v in plat_pos.items()}
         log(f"{len(plat_of):,} patterns with platform labels ({sum(len(v) for v in plat_of.values()):,} stops)")
-    return arc_of, plat_of
+    return arc_of, plat_of, plat_pos
 
 
 def build(feed: Feed, args) -> dict:
@@ -519,7 +534,7 @@ def build(feed: Feed, args) -> dict:
     rows = pd.DataFrame({"pat": pat_row[m].astype(np.int32), "i": idx[m].astype(np.int32), "off": off[m]})
     med = rows.groupby(["pat", "i"], sort=True).off.median().reset_index()
     # stop positions along the path: median shape_dist_traveled of the trips that use the pattern's own shape
-    arc_of, plat_of = build_arcs_and_platforms(
+    arc_of, plat_of, plat_pos = build_arcs_and_platforms(
         trips, tdf, pat_row, m, idx, dist, sidc, sid_list, cnt, pat_shape_id, shape_maps, stops, rep, rep_ids, stop_to_node, node)
     del rows, pat_row
     mp = med.pat.to_numpy()
@@ -538,9 +553,22 @@ def build(feed: Feed, args) -> dict:
     N = np.zeros((npat, 3, HOURS))
     F = np.ones((npat, 3, HOURS))
     base = pmed.reindex(g.pat).to_numpy()
-    fac = np.where((base > 0) & (g.n.to_numpy() >= 2), g.md.to_numpy() / np.where(base > 0, base, 1), 1.0)
+    # an hour with a single trip counts too (it used to be 1.0): the last bus of the night is often alone in its hour and much
+    # quicker than the typical trip, so it was announced up to an hour later than it passes
+    fac = np.where((base > 0) & (g.n.to_numpy() >= 1), g.md.to_numpy() / np.where(base > 0, base, 1), 1.0)
     N[g.pat.to_numpy(), g.day.to_numpy(), g.hour.to_numpy()] = g.n.to_numpy()
-    F[g.pat.to_numpy(), g.day.to_numpy(), g.hour.to_numpy()] = np.clip(fac, 0.6, 2.5)
+    F[g.pat.to_numpy(), g.day.to_numpy(), g.hour.to_numpy()] = np.clip(fac, 0.4, 2.5)
+    # exact departures: the first of the day and every late one (rounded down: better early at the stop than late)
+    by_freq = set(tdf.pat[tdf.trip_id.isin(freq_trips)])
+    deps: dict[tuple, list] = {}
+    for (p, d), first in exp.groupby(["pat", "day"])["first"]:
+        if p in by_freq:
+            continue
+        mins = np.sort((first.to_numpy() // 60).astype(np.int64))
+        late = mins[mins >= LATE_FROM]
+        full = [int(mins[0])] + (late if len(late) else mins[-1:]).tolist()
+        deps[(int(p), int(d))] = [full[0]] + np.diff(full).astype(int).tolist()
+    log(f"{sum(len(v) for v in deps.values()):,} exact departures (first and late) for {len(deps):,} pattern-days")
     if freq is not None and len(freq):
         info = tdf.set_index("trip_id")
         added = 0
@@ -586,6 +614,8 @@ def build(feed: Feed, args) -> dict:
             row["code"] = r.stop_code
         if rid in alt_ids:
             row["alt"] = alt_ids[rid]      # platform stop ids merged into this station (live feeds use them)
+        if rid in plat_pos:
+            row["plats"] = plat_pos[rid]
         st_rows.append(row)
     log(f"{len(st_rows):,} stations/stops used ({sum(1 for s in st_rows if s['kind']=='trunk')} trunk)")
 
@@ -635,6 +665,8 @@ def build(feed: Feed, args) -> dict:
                 ff = F[p, DAY_INDEX[d]]
                 if np.any(np.abs(ff - 1.0) > 1e-9):
                     ent["f"] = [round(float(v), 2) for v in ff]
+                if (p, DAY_INDEX[d]) in deps:
+                    ent["d"] = deps[(p, DAY_INDEX[d])]
                 svc[d] = ent
         patterns.append({
             "route": short if isinstance(short, str) and short else r.route_id,
@@ -685,6 +717,7 @@ def validate(out: dict) -> None:
         assert all(b >= a for a, b in zip(p["off"], p["off"][1:])), f"pattern {i}: offsets decrease"
         for d, e in p["svc"].items():
             assert d in DAYS and len(e["n"]) == HOURS and len(e.get("f", e["n"])) == HOURS
+            assert "d" not in e or (len(e["d"]) >= 2 and all(v >= 0 for v in e["d"])), f"pattern {i}: bad departures"
     nsh = len(out.get("shapes", []))
     for i, p in enumerate(out["patterns"]):
         assert "arc" not in p or len(p["arc"]) == len(p["stops"]), f"pattern {i}: arc/stops mismatch"
